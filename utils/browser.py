@@ -13,12 +13,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from playwright.async_api import async_playwright
+
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
 from utils.proxy import get_playwright_proxy
 
 if TYPE_CHECKING:
-	from playwright.async_api import BrowserContext, Locator, Page
+	from playwright.async_api import Browser, BrowserContext, Locator, Page, Playwright
 
 EMAIL_LOGIN_BUTTON_NAMES = (
 	re.compile(r'邮箱或用户名'),
@@ -167,10 +169,8 @@ class BrowserLoginResult:
 @dataclass(frozen=True)
 class BrowserLoginSettings:
 	headless: bool
-	humanize: bool
 	wait_timeout_ms: int
 	profile_dir: Path
-	cloakbrowser_binary_path: str | None
 	persist_profile: bool
 
 
@@ -186,28 +186,19 @@ def load_browser_login_settings(
 ) -> BrowserLoginSettings:
 	profile_base = Path(os.getenv('CHECKIN_BROWSER_PROFILE_DIR', '.browser_profiles'))
 	profile_dir = profile_base / provider / account_name
-	humanize = _env_bool('CHECKIN_HUMANIZE', True)
-	if provider == 'agentrouter':
-		humanize = _env_bool('CHECKIN_HUMANIZE_AGENTROUTER', humanize)
 	return BrowserLoginSettings(
 		headless=_env_bool('CHECKIN_HEADLESS', True),
-		humanize=humanize,
 		wait_timeout_ms=int(os.getenv('CHECKIN_WAIT_TIMEOUT_MS', str(DEFAULT_TIMEOUT_MS))),
 		profile_dir=profile_dir,
-		cloakbrowser_binary_path=os.getenv('CLOAKBROWSER_BINARY_PATH', '').strip() or None,
 		persist_profile=persist_profile,
 	)
 
 
-def _ensure_binary_path(settings: BrowserLoginSettings) -> None:
-	if settings.cloakbrowser_binary_path:
-		os.environ['CLOAKBROWSER_BINARY_PATH'] = settings.cloakbrowser_binary_path
-
-
-class _EphemeralBrowserContext:
-	def __init__(self, context: BrowserContext, browser) -> None:
+class _BrowserContext:
+	def __init__(self, context: BrowserContext, browser: Browser | None, playwright: Playwright) -> None:
 		self._context = context
 		self._browser = browser
+		self._playwright = playwright
 
 	def __getattr__(self, name: str):
 		return getattr(self._context, name)
@@ -216,7 +207,11 @@ class _EphemeralBrowserContext:
 		try:
 			await self._context.close(*args, **kwargs)
 		finally:
-			await self._browser.close()
+			try:
+				if self._browser is not None:
+					await self._browser.close()
+			finally:
+				await self._playwright.stop()
 
 
 def decode_browser_storage_state(value: str) -> dict:
@@ -245,15 +240,8 @@ async def launch_login_context(
 	use_proxy: bool = False,
 	storage_state: dict | None = None,
 ) -> BrowserContext:
-	_ensure_binary_path(settings)
-
-	launch_kwargs: dict = {
-		'headless': settings.headless,
-		'humanize': settings.humanize,
-		'viewport': {'width': 1920, 'height': 1080},
-	}
-	if settings.humanize:
-		launch_kwargs['human_preset'] = 'careful'
+	launch_kwargs: dict = {'headless': settings.headless}
+	context_kwargs: dict = {'viewport': {'width': 1920, 'height': 1080}}
 
 	proxy = get_playwright_proxy(use_proxy=use_proxy)
 	if proxy:
@@ -265,22 +253,25 @@ async def launch_login_context(
 	elif use_proxy:
 		print('[WARN] Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
-	if settings.persist_profile:
-		if storage_state is not None:
-			raise ValueError('storage_state cannot be combined with a persistent browser profile')
-		from cloakbrowser import launch_persistent_context_async
-
-		settings.profile_dir.mkdir(parents=True, exist_ok=True)
-		return cast('BrowserContext', await launch_persistent_context_async(str(settings.profile_dir), **launch_kwargs))
-
-	from cloakbrowser import launch_async
-
-	context_kwargs = {'viewport': launch_kwargs.pop('viewport')}
-	if storage_state is not None:
-		context_kwargs['storage_state'] = storage_state
-	browser = await launch_async(**launch_kwargs)
-	context = await browser.new_context(**context_kwargs)
-	return cast('BrowserContext', _EphemeralBrowserContext(context, browser))
+	if settings.persist_profile and storage_state is not None:
+		raise ValueError('storage_state cannot be combined with a persistent browser profile')
+	playwright = await async_playwright().start()
+	browser = None
+	try:
+		if settings.persist_profile:
+			settings.profile_dir.mkdir(parents=True, exist_ok=True)
+			context = await playwright.chromium.launch_persistent_context(
+				str(settings.profile_dir), **launch_kwargs, **context_kwargs
+			)
+		else:
+			if storage_state is not None:
+				context_kwargs['storage_state'] = storage_state
+			browser = await playwright.chromium.launch(**launch_kwargs)
+			context = await browser.new_context(**context_kwargs)
+		return cast('BrowserContext', _BrowserContext(context, browser, playwright))
+	except BaseException:
+		await playwright.stop()
+		raise
 
 
 def get_screenshot_dir() -> Path:

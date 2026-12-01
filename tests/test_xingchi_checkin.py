@@ -177,11 +177,10 @@ def test_invalid_xingchi_configuration_is_rejected(monkeypatch, value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reward', [0, 300])
-async def test_main_reports_real_reward_without_fabricated_usage(account, monkeypatch, capsys, reward):
+async def test_main_reports_real_reward_without_fabricated_usage(account, monkeypatch, capsys, tmp_path, reward):
 	monkeypatch.setattr(checkin, 'load_accounts_config', lambda: [account])
-	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
-	monkeypatch.setattr(checkin, 'save_balance_hash', lambda value: None)
-	monkeypatch.setattr(checkin.notify, 'push_message', lambda *args, **kwargs: None)
+	monkeypatch.setattr(checkin, 'RUNTIME', tmp_path)
+	monkeypatch.setattr(checkin.notify, 'send_telegram', lambda *args, **kwargs: None)
 
 	async def result(*args):
 		return (

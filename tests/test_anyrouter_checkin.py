@@ -35,13 +35,15 @@ def api_response(data=None, *, status=200, success=True):
 
 
 @pytest.mark.asyncio
-async def test_disabled_anyrouter_skips_without_using_personal_token_or_notifying(browser, monkeypatch, capsys):
+async def test_disabled_anyrouter_skips_without_using_personal_token_or_notifying(
+	browser, monkeypatch, capsys, tmp_path
+):
 	page, context = browser
 	page.evaluate.return_value = api_response({'checkin_enabled': False})
 	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'access_token': DUMMY_ACCESS_TOKEN}]))
-	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
+	monkeypatch.setattr(checkin, 'RUNTIME', tmp_path)
 	notify = MagicMock()
-	monkeypatch.setattr(checkin.notify, 'push_message', notify)
+	monkeypatch.setattr(checkin.notify, 'send_telegram', notify)
 
 	with pytest.raises(SystemExit) as exc:
 		await checkin.main()

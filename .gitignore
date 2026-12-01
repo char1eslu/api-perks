@@ -6,9 +6,9 @@ __pycache__
 .ruff_cache
 .mypy_cache
 .coverage
+.runtime/
 coverage.xml
 htmlcov
-balance_hash.txt
 .browser_profiles
 .anyrouter_sessions
 checkin_screenshots

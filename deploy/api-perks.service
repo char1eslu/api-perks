@@ -1,0 +1,17 @@
+[Unit]
+Description=API Perks check-in and manual requests
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/api-perks
+ExecStart=/usr/bin/xvfb-run -a /home/ubuntu/api-perks/.venv/bin/python /home/ubuntu/api-perks/checkin.py --poll
+Environment=API_PERKS_GITHUB_REPO=char1eslu/api-perks
+Environment=PLAYWRIGHT_BROWSERS_PATH=/home/ubuntu/api-perks/.runtime/playwright
+Environment=CHECKIN_HEADLESS=false
+Environment=CHECKIN_WAIT_TIMEOUT_MS=60000
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+TimeoutStartSec=8min

@@ -1,9 +1,9 @@
 import asyncio
 import base64
 import json
-import sys
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -76,25 +76,15 @@ async def test_launch_login_context_uses_persistent_context_when_enabled(monkeyp
 		calls['kwargs'] = kwargs
 		return context
 
-	monkeypatch.setitem(
-		sys.modules,
-		'cloakbrowser',
-		SimpleNamespace(launch_persistent_context_async=fake_launch_persistent_context_async),
-	)
+	engine = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=fake_launch_persistent_context_async))
+	monkeypatch.setattr('utils.browser.async_playwright', lambda: SimpleNamespace(start=AsyncMock(return_value=engine)))
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
 
 	settings = load_browser_login_settings('Account 1', 'anyrouter', persist_profile=True)
-	settings = settings.__class__(
-		headless=settings.headless,
-		humanize=False,
-		wait_timeout_ms=settings.wait_timeout_ms,
-		profile_dir=tmp_path / 'profiles' / 'anyrouter' / 'Account 1',
-		cloakbrowser_binary_path=settings.cloakbrowser_binary_path,
-		persist_profile=settings.persist_profile,
-	)
 
 	result = await launch_login_context(settings)
 
-	assert cast(Any, result) is context
+	assert cast(Any, result)._context is context
 	assert calls['profile_dir'] == str(settings.profile_dir)
 
 
@@ -127,27 +117,18 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 		browser.launch_kwargs = kwargs
 		return browser
 
-	monkeypatch.setitem(
-		sys.modules,
-		'cloakbrowser',
-		SimpleNamespace(launch_async=fake_launch_async),
-	)
+	engine = SimpleNamespace(chromium=SimpleNamespace(launch=fake_launch_async), stop=AsyncMock())
+	monkeypatch.setattr('utils.browser.async_playwright', lambda: SimpleNamespace(start=AsyncMock(return_value=engine)))
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
 
 	settings = load_browser_login_settings('Account 1', 'agentrouter', persist_profile=False)
-	settings = settings.__class__(
-		headless=settings.headless,
-		humanize=False,
-		wait_timeout_ms=settings.wait_timeout_ms,
-		profile_dir=tmp_path / 'profiles' / 'agentrouter' / 'Account 1',
-		cloakbrowser_binary_path=settings.cloakbrowser_binary_path,
-		persist_profile=settings.persist_profile,
-	)
 
 	context = await launch_login_context(settings)
 	await context.close()
 
 	assert cast(Any, context).closed is True
 	assert browser.closed is True
+	engine.stop.assert_awaited_once()
 	assert not settings.profile_dir.exists()
 
 
@@ -189,7 +170,8 @@ async def test_launch_login_context_passes_storage_state_to_ephemeral_context(mo
 	async def fake_launch_async(**kwargs):
 		return browser
 
-	monkeypatch.setitem(sys.modules, 'cloakbrowser', SimpleNamespace(launch_async=fake_launch_async))
+	engine = SimpleNamespace(chromium=SimpleNamespace(launch=fake_launch_async), stop=AsyncMock())
+	monkeypatch.setattr('utils.browser.async_playwright', lambda: SimpleNamespace(start=AsyncMock(return_value=engine)))
 	settings = load_browser_login_settings('Account 1', 'agentrouter', persist_profile=False)
 	state: dict[str, list[object]] = {'cookies': [], 'origins': []}
 

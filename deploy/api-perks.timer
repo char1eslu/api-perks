@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll API Perks manual requests and check-in schedule
+
+[Timer]
+OnCalendar=*-*-* *:00/2:00 UTC
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

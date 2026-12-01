@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-AnyRouter.top 自动签到脚本
+API Perks 多站签到
 """
 
+import argparse
 import asyncio
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
+from html import escape
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -19,11 +22,11 @@ if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
 import httpx
-from cloakbrowser import launch_async
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from utils.agentrouter import check_in_agentrouter
 from utils.browser import (
 	LINUXDO_AUTHORIZE_URL,
 	LINUXDO_OAUTH_API_SUFFIX,
@@ -38,54 +41,44 @@ from utils.browser import (
 	navigate_login_page,
 	prepare_browser_page,
 	save_login_screenshot,
-	take_pending_screenshots,
 	verify_browser_login,
 	wait_for_waf_ready,
 )
 from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
-from utils.notify import notify
-from utils.proxy import get_playwright_proxy, get_proxy_server
+from utils.manual_dispatch import latest_manual_run
+from utils.notify import NotificationKit
+from utils.proxy import get_proxy_server
 from utils.xingchi import check_in_xingchi
 
-load_dotenv()
+load_dotenv(interpolate=False)
+notify = NotificationKit()
 
-BALANCE_HASH_FILE = 'balance_hash.txt'
+BJT = timezone(timedelta(hours=8))
+RUNTIME = Path('.runtime')
 ANYROUTER_SESSION_DIR = Path('.anyrouter_sessions')
 
 
-def load_balance_hash():
-	"""加载余额hash"""
+def read_state(path: Path) -> dict:
+	if not path.exists():
+		return {}
+	state = json.loads(path.read_text(encoding='utf-8'))
+	if not isinstance(state, dict):
+		raise ValueError('Invalid check-in state')
+	return state
+
+
+def save_state(path: Path, state: dict) -> None:
+	path.parent.mkdir(parents=True, exist_ok=True)
+	temporary = path.with_suffix('.tmp')
 	try:
-		if os.path.exists(BALANCE_HASH_FILE):
-			with open(BALANCE_HASH_FILE, 'r', encoding='utf-8') as f:
-				return f.read().strip()
-	except Exception:  # nosec B110
-		pass
-	return None
-
-
-def save_balance_hash(balance_hash):
-	"""保存余额hash"""
-	try:
-		with open(BALANCE_HASH_FILE, 'w', encoding='utf-8') as f:
-			f.write(balance_hash)
-	except Exception as e:
-		print(f'Warning: Failed to save balance hash: {e}')
-
-
-def generate_balance_hash(balances):
-	"""生成余额数据的hash"""
-	simple_balances = (
-		{k: {'quota': v.get('quota'), 'used': v.get('used')} for k, v in balances.items()} if balances else {}
-	)
-	balance_json = json.dumps(simple_balances, sort_keys=True, separators=(',', ':'))
-	return hashlib.sha256(balance_json.encode('utf-8')).hexdigest()[:16]
-
-
-def get_exit_code(success_count: int) -> int:
-	"""至少一个账号签到成功时，整个任务视为成功。"""
-	return 0 if success_count > 0 else 1
+		with os.fdopen(
+			os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8'
+		) as stream:
+			json.dump(state, stream, ensure_ascii=False)
+		temporary.replace(path)
+	finally:
+		temporary.unlink(missing_ok=True)
 
 
 def parse_cookies(cookies_data):
@@ -113,21 +106,18 @@ async def get_waf_cookies_with_browser(
 	"""使用浏览器获取 WAF cookies"""
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
 
-	launch_kwargs: dict = {'headless': True}
-	proxy = get_playwright_proxy(use_proxy=use_proxy)
-	if proxy:
-		launch_kwargs['proxy'] = proxy
-	browser = await launch_async(**launch_kwargs)
+	settings = load_browser_login_settings(account_name, 'session', persist_profile=False)
+	context = await launch_login_context(settings, use_proxy=use_proxy)
 
 	try:
-		page = await browser.new_page()
+		page = await context.new_page()
 		await prepare_browser_page(page)
 		print(f'[PROCESSING] {account_name}: Access login page to get initial cookies...')
 
 		await page.goto(login_url, wait_until='domcontentloaded')
 		await wait_for_waf_ready(page)
 
-		cookies = await page.context.cookies()
+		cookies = await context.cookies()
 
 		waf_cookies = {}
 		for cookie in cookies:
@@ -142,17 +132,16 @@ async def get_waf_cookies_with_browser(
 
 		if missing_cookies:
 			print(f'[FAILED] {account_name}: Missing WAF cookies: {missing_cookies}')
-			await browser.close()
 			return None
 
 		print(f'[SUCCESS] {account_name}: Successfully got all WAF cookies')
-		await browser.close()
 		return waf_cookies
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred while getting WAF cookies: {e}')
-		await browser.close()
 		return None
+	finally:
+		await context.close()
 
 
 async def login_with_credentials(
@@ -175,8 +164,7 @@ async def login_with_credentials(
 
 	debug_print(
 		f'[INFO] {account_name}: Browser profile={settings.profile_dir}, '
-		f'persist={settings.persist_profile}, headless={settings.headless}, '
-		f'humanize={settings.humanize}, timeout={timeout_ms}ms'
+		f'persist={settings.persist_profile}, headless={settings.headless}, timeout={timeout_ms}ms'
 	)
 
 	print(
@@ -710,7 +698,13 @@ async def check_in_anyrouter(
 			status, payload = await request(provider.user_info_path, token=token)
 			profile = payload.get('data')
 			if status == 200 and payload.get('success') is True and isinstance(profile, dict):
-				return True, before, user_balance(profile)
+				after = user_balance(profile)
+				after['check_in_reward'] = (
+					0
+					if already_checked
+					else after['quota'] + after['used_quota'] - before['quota'] - before['used_quota']
+				)
+				return True, before, after
 		except Exception as exc:
 			print(f'[WARN] {account_name}: Post-check-in balance unavailable ({type(exc).__name__})')
 		return True, before, None
@@ -737,6 +731,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+	if account.provider == 'agentrouter' and account.has_login_credentials() and not account.uses_linuxdo_oauth():
+		return await check_in_agentrouter(account, provider_config)
 
 	if (
 		account.provider == 'anyrouter'
@@ -766,6 +762,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		)
 		if not login_result:
 			return False, None, None
+		if login_result.checked_in is not True:
+			return False, None, {'success': False, 'error': 'AgentRouter OAuth did not confirm check-in'}
 		all_cookies = login_result.cookies
 		resolved_api_user = login_result.api_user
 		auth_method = 'Linux.do OAuth'
@@ -889,188 +887,125 @@ def run_check_in_requests(
 		return False, None, None
 
 
-async def main():
-	"""主函数"""
-	if is_debug_enabled():
-		print('[INFO] DEBUG_MODE enabled')
-		proxy_server = os.getenv('CHECKIN_PROXY_URL', '').strip()
-		if proxy_server:
-			print(f'[INFO] Proxy endpoint available: {proxy_server} (enabled per provider use_proxy)')
-		else:
-			print('[INFO] CHECKIN_PROXY_URL not set; providers with use_proxy=true will run without proxy')
-	else:
-		print('[INFO] Debug mode disabled (set DEBUG_MODE=true to enable screenshots and verbose logs)')
+def account_report(account: AccountConfig, index: int, status: str, before: dict | None, after: dict | None) -> str:
+	name = account.get_display_name(index)
+	line = f'[{status}] {name}'
+	if not after or not after.get('success'):
+		return f'{line} · {after["error"]}' if after and after.get('error') else line
+	tracks_usage = account.provider != 'xingchi'
+	quota, used = after['quota'], after['used_quota']
+	if status != 'SUCCESS' or not before or not before.get('success'):
+		usage = f'  |  累计消耗: ${used:.2f}' if tracks_usage else ''
+		return f'{line} · 余额: ${quota:.2f}{usage}'
+	return format_check_in_notification(
+		{
+			'name': name,
+			'tracks_usage': tracks_usage,
+			'before_quota': before['quota'],
+			'before_used': before['used_quota'],
+			'after_quota': quota,
+			'after_used': used,
+			'check_in_reward': after.get('check_in_reward', 0),
+			'usage_increase': used - before['used_quota'],
+			'balance_change': quota - before['quota'],
+		}
+	)
 
-	print('[SYSTEM] AnyRouter.top multi-account auto check-in script started')
-	print(f'[TIME] Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
 
-	app_config = AppConfig.load_from_env()
-	print(f'[INFO] Loaded {len(app_config.providers)} provider configuration(s)')
-	if is_debug_enabled():
-		for provider_name, provider in sorted(app_config.providers.items()):
-			print(f'[INFO] Provider "{provider_name}": use_proxy={provider.use_proxy}')
+async def main(*, poll: bool = False, force: bool = False):
+	now = datetime.now(UTC)
+	state_path = RUNTIME / 'daily.json'
+	state = read_state(state_path)
+	run_id = 0
+	if poll:
+		last_run_id = state.get('manual_run', 0)
+		if repository := os.getenv('API_PERKS_GITHUB_REPO'):
+			run_id = await asyncio.to_thread(latest_manual_run, repository, last_run_id, now)
+		force = run_id > last_run_id
+		if not force:
+			run_id = 0
+		# This keeps retries at :08/:38 even when the timer is also looking for manual requests.
+		slot = (int(now.timestamp()) - 8 * 60) // (30 * 60)
+		if not force and state.get('slot') == slot:
+			sys.exit(0)
+		state['slot'] = slot
+	if run_id:
+		state['manual_run'] = run_id
 
+	stamp = now.astimezone(BJT)
+	today = stamp.date().isoformat()
+	if state.get('date') != today:
+		state.update(date=today, accounts={}, notified='')
+	daily = state['accounts']
 	accounts = load_accounts_config()
 	if not accounts:
-		error_msg = '[FAILED] Unable to load account configuration, program exits'
-		print(error_msg)
-		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
+		print('[FAILED] Unable to load account configuration')
 		sys.exit(1)
-
-	print(f'[INFO] Found {len(accounts)} account configurations')
-
-	last_balance_hash = load_balance_hash()
-
-	success_count = 0
-	skipped_count = 0
-	total_count = len(accounts)
-	notification_content = []
-	current_balances = {}
-	account_check_in_details = {}
-	need_notify = False
-	balance_changed = False
-
-	for i, account in enumerate(accounts):
-		account_key = f'account_{i + 1}'
+	save_state(state_path, state)
+	app_config = AppConfig.load_from_env()
+	rows = []
+	for index, account in enumerate(accounts):
+		identity = account.api_user or account.email or account.get_display_name(index)
+		key = hashlib.sha256(f'{account.provider}:{identity}'.encode()).hexdigest()
+		previous = daily.get(key)
+		if not force and previous and previous['status'] in ('SUCCESS', 'SKIP'):
+			rows.append(previous)
+			continue
 		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
-			if success is None:
-				skipped_count += 1
-				continue
-			if success:
-				success_count += 1
+			success, before, after = await check_in_account(account, index, app_config)
+			status = 'SUCCESS' if success else 'SKIP' if success is None else 'FAIL'
+			row = {'status': status, 'report': account_report(account, index, status, before, after)}
+		except Exception as exc:
+			row = {'status': 'FAIL', 'report': f'[FAIL] {account.get_display_name(index)} ({type(exc).__name__})'}
+		rows.append(row)
+		if not previous or previous['status'] != 'SUCCESS':
+			daily[key] = row
+			save_state(state_path, state)
 
-			should_notify_this_account = False
-
-			if not success:
-				should_notify_this_account = True
-				need_notify = True
-				account_name = account.get_display_name(i)
-				print(f'[NOTIFY] {account_name} failed, will send notification')
-
-			if user_info_after and user_info_after.get('success'):
-				current_quota = user_info_after['quota']
-				current_used = user_info_after['used_quota']
-				current_balances[account_key] = {'quota': current_quota, 'used': current_used}
-
-				if user_info_before and user_info_before.get('success'):
-					before_quota = user_info_before['quota']
-					before_used = user_info_before['used_quota']
-					after_quota = user_info_after['quota']
-					after_used = user_info_after['used_quota']
-
-					total_before = before_quota + before_used
-					total_after = after_quota + after_used
-
-					check_in_reward = user_info_after.get('check_in_reward', total_after - total_before)
-					usage_increase = after_used - before_used
-					balance_change = after_quota - before_quota
-
-					account_check_in_details[account_key] = {
-						'name': account.get_display_name(i),
-						'tracks_usage': account.provider != 'xingchi',
-						'before_quota': before_quota,
-						'before_used': before_used,
-						'after_quota': after_quota,
-						'after_used': after_used,
-						'check_in_reward': check_in_reward,
-						'usage_increase': usage_increase,
-						'balance_change': balance_change,
-						'success': success,
-					}
-
-			if should_notify_this_account:
-				account_name = account.get_display_name(i)
-				status = '[SUCCESS]' if success else '[FAIL]'
-				account_result = f'{status} {account_name}'
-				if user_info_after and user_info_after.get('success'):
-					account_result += f'\n{user_info_after["display"]}'
-				elif user_info_after:
-					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
-				notification_content.append(account_result)
-
-		except Exception as e:
-			account_name = account.get_display_name(i)
-			print(f'[FAILED] {account_name} processing exception: {e}')
-			need_notify = True
-			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
-
-	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
-	if current_balance_hash:
-		if last_balance_hash is None:
-			balance_changed = True
-			need_notify = True
-			print('[NOTIFY] First run detected, will send notification with current balances')
-		elif current_balance_hash != last_balance_hash:
-			balance_changed = True
-			need_notify = True
-			print('[NOTIFY] Balance changes detected, will send notification')
-		else:
-			print('[INFO] No balance changes detected')
-
-	if balance_changed:
-		for i, account in enumerate(accounts):
-			account_key = f'account_{i + 1}'
-			if account_key in account_check_in_details:
-				detail = account_check_in_details[account_key]
-				account_name = detail['name']
-				account_result = format_check_in_notification(detail)
-				if not any(account_name in item for item in notification_content):
-					notification_content.append(account_result)
-
-	if current_balance_hash:
-		save_balance_hash(current_balance_hash)
-
-	failed_count = total_count - success_count - skipped_count
-	summary = [
-		'[STATS] Check-in result statistics:',
-		f'[SUCCESS] Success: {success_count}/{total_count}',
-		f'[SKIP] Skipped: {skipped_count}/{total_count}',
-		f'[FAIL] Failed: {failed_count}/{total_count}',
-	]
-
-	if need_notify and notification_content:
-		if success_count == total_count:
-			summary.append('[SUCCESS] All accounts check-in successful!')
-		elif success_count > 0:
-			summary.append('[WARN] Some accounts check-in successful')
-		else:
-			summary.append('[ERROR] All attempted check-ins failed')
-
-		time_info = f'[TIME] Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
-
-		notify_content = '\n\n'.join([time_info, '\n'.join(notification_content), '\n'.join(summary)])
-		screenshot_paths = take_pending_screenshots() if is_debug_enabled() else []
-		if screenshot_paths:
-			github_run_id = os.getenv('GITHUB_RUN_ID', '').strip()
-			github_repo = os.getenv('GITHUB_REPOSITORY', '').strip()
-			screenshot_hint = f'[SCREENSHOT] {len(screenshot_paths)} debug screenshot(s) saved'
-			if github_run_id and github_repo:
-				run_url = f'https://github.com/{github_repo}/actions/runs/{github_run_id}'
-				screenshot_hint += f'. Download artifact `checkin-screenshots-{github_run_id}` from: {run_url}'
-			else:
-				screenshot_hint += ' to `checkin_screenshots/`'
-			notify_content += f'\n\n{screenshot_hint}'
-
-		print(notify_content)
-		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
-		print('[NOTIFY] Notification sent due to failures or balance changes')
-	else:
-		print('\n'.join(summary))
-		print('[INFO] No failures or balance changes to notify')
-
-	sys.exit(0 if skipped_count == total_count else get_exit_code(success_count))
+	failed = sum(row['status'] == 'FAIL' for row in rows)
+	skipped = sum(row['status'] == 'SKIP' for row in rows)
+	total = len(rows)
+	summary = f'Success: {total - failed - skipped}/{total}\nSkipped: {skipped}/{total}\nFailed: {failed}/{total}'
+	report = '\n\n'.join([*(row['report'] for row in rows), summary])
+	source = f'GitHub 手动测试 #{run_id}' if run_id else '手动测试' if force else '签到'
+	print(f'API Perks {source} · {stamp:%Y-%m-%d %H:%M:%S} 北京时间\n{report}')
+	fingerprint = hashlib.sha256(report.encode()).hexdigest()
+	if (
+		notify.telegram_bot_token
+		and notify.telegram_chat_id
+		and (force or (skipped != total and state['notified'] != fingerprint))
+	):
+		try:
+			message = f'{stamp:%Y-%m-%d %H:%M:%S} 北京时间\n\n{report}'
+			notify.send_telegram(f'API Perks {source}', escape(message))
+			if not force:
+				state['notified'] = fingerprint
+				save_state(state_path, state)
+			print('[Telegram] Message push successful')
+		except Exception as exc:
+			print(f'[Telegram] Message push failed ({type(exc).__name__})')
+			sys.exit(1)
+	sys.exit(int(failed > 0))
 
 
 def run_main():
-	"""运行主函数的包装函数"""
+	parser = argparse.ArgumentParser(description='API Perks daily check-in')
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument('--poll', action='store_true', help='Process scheduled slots and manual requests')
+	mode.add_argument('--force', action='store_true', help='Test all configured accounts again')
+	args = parser.parse_args()
+	os.umask(0o077)
 	try:
-		asyncio.run(main())
-	except KeyboardInterrupt:
-		print('\n[WARNING] Program interrupted by user')
-		sys.exit(1)
-	except Exception as e:
-		print(f'\n[FAILED] Error occurred during program execution: {e}')
+		RUNTIME.mkdir(exist_ok=True)
+		with (RUNTIME / 'checkin.lock').open('a') as lock:
+			try:
+				fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			except BlockingIOError:
+				print('API Perks is already running')
+				sys.exit(0 if args.poll else 1)
+			asyncio.run(main(poll=args.poll, force=args.force))
+	except (KeyboardInterrupt, OSError, ValueError) as exc:
+		print(f'[FAILED] API Perks stopped ({type(exc).__name__})')
 		sys.exit(1)
 
 
