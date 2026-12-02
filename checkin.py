@@ -446,7 +446,7 @@ def format_check_in_notification(detail: dict) -> str:
 
 
 async def check_in_anyrouter(
-	account: AccountConfig, account_name: str, provider: ProviderConfig
+	account: AccountConfig, account_name: str, provider: ProviderConfig, today: str
 ) -> tuple[bool | None, dict | None, dict | None]:
 	origin = 'https://anyrouter.top'
 	context = None
@@ -692,7 +692,20 @@ async def check_in_anyrouter(
 		)
 		if status != 200 or (payload.get('success') is not True and not already_checked):
 			return failure(f'AnyRouter check-in did not succeed (HTTP {status})')
-		print(f'[SUCCESS] {account_name}: {"Already checked in today" if already_checked else "Check-in successful!"}')
+		result = payload.get('data')
+		claimed_today = not already_checked and isinstance(result, dict) and result.get('checkin_date') == today
+		if not claimed_today:
+			# The site's "today" can still refer to yesterday in Beijing.
+			status, payload = await request(provider.sign_in_path, token=token)
+			data = payload.get('data')
+			stats = data.get('stats') if isinstance(data, dict) else None
+			records = stats.get('records') if isinstance(stats, dict) else None
+			if status != 200 or payload.get('success') is not True or not isinstance(records, list):
+				return failure(f'Could not verify AnyRouter check-in history (HTTP {status})')
+			if not any(isinstance(record, dict) and record.get('checkin_date') == today for record in records):
+				return failure(f'AnyRouter has no check-in record for {today}; will retry')
+		message = f'Check-in successful for {today}' if claimed_today else f'Check-in record confirmed for {today}'
+		print(f'[SUCCESS] {account_name}: {message}')
 
 		try:
 			status, payload = await request(provider.user_info_path, token=token)
@@ -700,9 +713,9 @@ async def check_in_anyrouter(
 			if status == 200 and payload.get('success') is True and isinstance(profile, dict):
 				after = user_balance(profile)
 				after['check_in_reward'] = (
-					0
-					if already_checked
-					else after['quota'] + after['used_quota'] - before['quota'] - before['used_quota']
+					after['quota'] + after['used_quota'] - before['quota'] - before['used_quota']
+					if claimed_today
+					else 0
 				)
 				return True, before, after
 		except Exception as exc:
@@ -718,7 +731,7 @@ async def check_in_anyrouter(
 				print(f'[WARN] {account_name}: Browser close failed ({type(exc).__name__})')
 
 
-async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig, today: str):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
@@ -739,7 +752,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		and provider_config.domain.rstrip('/') == 'https://anyrouter.top'
 		and provider_config.needs_manual_check_in()
 	):
-		return await check_in_anyrouter(account, account_name, provider_config)
+		return await check_in_anyrouter(account, account_name, provider_config, today)
 
 	# 显式认证方式优先
 	all_cookies = None
@@ -952,7 +965,7 @@ async def main(*, poll: bool = False, force: bool = False):
 			rows.append(previous)
 			continue
 		try:
-			success, before, after = await check_in_account(account, index, app_config)
+			success, before, after = await check_in_account(account, index, app_config, today)
 			status = 'SUCCESS' if success else 'SKIP' if success is None else 'FAIL'
 			row = {'status': status, 'report': account_report(account, index, status, before, after)}
 		except Exception as exc:
