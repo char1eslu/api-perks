@@ -154,7 +154,7 @@ class AccountConfig:
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
-	password: str | None = None
+	password: str | None = field(default=None, repr=False)
 	auth_type: Literal['linuxdo_oauth'] | None = None
 	access_token: str | None = field(default=None, repr=False)
 	refresh_token: str | None = field(default=None, repr=False)
@@ -227,6 +227,12 @@ def load_accounts_config() -> list[AccountConfig] | None:
 					return None
 				accounts.append(AccountConfig.from_dict(account_dict, i))
 				continue
+			if provider == 'omniai' and not all(
+				isinstance(value, str) and value.strip()
+				for value in (account_dict.get('email'), account_dict.get('password'))
+			):
+				print(f'ERROR: Account {i + 1} OmniAI requires email and password')
+				return None
 			auth_type = account_dict.get('auth_type')
 			if auth_type not in (None, 'linuxdo_oauth'):
 				print(f'ERROR: Account {i + 1} has unsupported auth_type: {auth_type}')

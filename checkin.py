@@ -48,6 +48,7 @@ from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts
 from utils.debug import debug_print, is_debug_enabled
 from utils.manual_dispatch import latest_manual_run
 from utils.notify import NotificationKit
+from utils.omniai import check_in_omniai
 from utils.proxy import get_proxy_server
 from utils.xingchi import check_in_xingchi
 
@@ -737,6 +738,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	print(f'\n[PROCESSING] Starting to process {account_name}')
 	if account.provider == 'xingchi':
 		return await check_in_xingchi(account, account_name, ANYROUTER_SESSION_DIR)
+	if account.provider == 'omniai':
+		return await check_in_omniai(account, account_name, today)
 
 	provider_config = app_config.get_provider(account.provider)
 	if not provider_config:
@@ -905,11 +908,15 @@ def account_report(account: AccountConfig, index: int, status: str, before: dict
 	line = f'[{status}] {name}'
 	if not after or not after.get('success'):
 		return f'{line} · {after["error"]}' if after and after.get('error') else line
-	tracks_usage = account.provider != 'xingchi'
+	tracks_usage = account.provider not in ('xingchi', 'omniai')
+	reward = after.get('check_in_reward', 0)
+	reward_text = f' · 签到获得: +${reward:.2f}' if reward else ''
+	if 'quota' not in after:
+		return f'{line}{reward_text}'
 	quota, used = after['quota'], after['used_quota']
 	if status != 'SUCCESS' or not before or not before.get('success'):
 		usage = f'  |  累计消耗: ${used:.2f}' if tracks_usage else ''
-		return f'{line} · 余额: ${quota:.2f}{usage}'
+		return f'{line} · 余额: ${quota:.2f}{usage}{reward_text}'
 	return format_check_in_notification(
 		{
 			'name': name,
@@ -918,7 +925,7 @@ def account_report(account: AccountConfig, index: int, status: str, before: dict
 			'before_used': before['used_quota'],
 			'after_quota': quota,
 			'after_used': used,
-			'check_in_reward': after.get('check_in_reward', 0),
+			'check_in_reward': reward,
 			'usage_increase': used - before['used_quota'],
 			'balance_change': quota - before['quota'],
 		}
