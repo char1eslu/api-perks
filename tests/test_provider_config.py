@@ -10,6 +10,23 @@ def test_builtin_provider_profile_persistence_defaults(monkeypatch):
 
 	assert config.providers['anyrouter'].persist_profile is True
 	assert config.providers['agentrouter'].persist_profile is False
+	assert config.providers['lumina'].domain == 'https://api.luminaai.dpdns.org'
+	assert config.providers['lumina'].sign_in_path == '/api/user/checkin'
+	assert config.providers['lumina'].needs_waf_cookies() is False
+
+
+def test_lumina_refresh_cookie_account_loads(monkeypatch):
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps([{'provider': 'lumina', 'api_user': '123', 'cookies': {'new_api_refresh': 'test-only'}}]),
+	)
+	monkeypatch.delenv('XINGCHI_ACCOUNTS', raising=False)
+
+	accounts = load_accounts_config()
+
+	assert accounts is not None
+	assert accounts[0].provider == 'lumina'
+	assert accounts[0].cookies == {'new_api_refresh': 'test-only'}
 
 
 def test_provider_profile_persistence_can_override_builtin(monkeypatch):

@@ -446,10 +446,10 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
-async def check_in_anyrouter(
+async def check_in_newapi(
 	account: AccountConfig, account_name: str, provider: ProviderConfig, today: str
 ) -> tuple[bool | None, dict | None, dict | None]:
-	origin = 'https://anyrouter.top'
+	origin = provider.domain.rstrip('/')
 	context = None
 	before = None
 	token = (account.access_token or '').strip()
@@ -468,20 +468,23 @@ async def check_in_anyrouter(
 	try:
 		if refresh_seed is not None:
 			if not isinstance(refresh_seed, str) or not refresh_seed.strip() or not account.api_user:
-				return failure('AnyRouter automatic renewal requires new_api_refresh and api_user')
+				return failure('New API automatic renewal requires new_api_refresh and api_user')
 			key = hashlib.sha256(b'AnyRouter refresh cache\0' + refresh_seed.encode()).digest()
 			session_cipher = Fernet(base64.urlsafe_b64encode(key))
-			session_path = ANYROUTER_SESSION_DIR / f'{hashlib.sha256(refresh_seed.encode()).hexdigest()}.enc'
+			cache_name = hashlib.sha256(refresh_seed.encode()).hexdigest()
+			if account.provider != 'anyrouter':
+				cache_name = f'{account.provider}-{cache_name}'
+			session_path = ANYROUTER_SESSION_DIR / f'{cache_name}.enc'
 			if session_path.exists():
 				try:
 					refresh_value = session_cipher.decrypt(session_path.read_bytes()).decode()
 				except (InvalidToken, UnicodeError):
-					return failure('AnyRouter encrypted session cache is invalid; export a new refresh Cookie')
+					return failure('New API encrypted session cache is invalid; export a new refresh Cookie')
 		elif token:
 			session_cookies = {}
 		if not token and not session_cookies:
 			if not account.api_user:
-				return failure('AnyRouter Linux.do login requires api_user to verify the account')
+				return failure('New API Linux.do login requires api_user to verify the account')
 			try:
 				state = decode_browser_storage_state(os.getenv('LINUXDO_STORAGE_STATE', ''))
 			except ValueError as exc:
@@ -493,7 +496,7 @@ async def check_in_anyrouter(
 			]
 			if not cookies:
 				return failure('LINUXDO_STORAGE_STATE contains no Linux.do cookies')
-			# Restoring an AnyRouter session would skip the login that is being checked.
+			# Restoring a New API session would skip the login that is being checked.
 			storage_state = {'cookies': cookies, 'origins': []}
 
 		settings = load_browser_login_settings(account_name, account.provider, persist_profile=False)
@@ -550,15 +553,15 @@ async def check_in_anyrouter(
 		status, payload = await request('/api/status')
 		options = payload.get('data')
 		if status != 200 or payload.get('success') is not True or not isinstance(options, dict):
-			return failure(f'Could not read AnyRouter check-in status from /api/status (HTTP {status})')
+			return failure(f'Could not read New API check-in status from /api/status (HTTP {status})')
 		if options.get('checkin_enabled') is True and options.get('turnstile_check') is True:
-			return failure('AnyRouter check-in requires interactive verification')
+			return failure('New API check-in requires interactive verification')
 		if token or session_cookies:
 			if options.get('checkin_enabled') is False:
-				print(f'[SKIP] {account_name}: AnyRouter disabled check-in (checkin_enabled=false)')
+				print(f'[SKIP] {account_name}: New API disabled check-in (checkin_enabled=false)')
 				return None, None, None
 			if options.get('checkin_enabled') is not True:
-				return failure('AnyRouter /api/status did not specify checkin_enabled')
+				return failure('New API /api/status did not specify checkin_enabled')
 			if refresh_seed is not None:
 				# The SPA must not rotate this Cookie outside the controlled refresh request.
 				await page.goto(f'{origin}/api/status', wait_until='domcontentloaded', timeout=settings.wait_timeout_ms)
@@ -567,7 +570,7 @@ async def check_in_anyrouter(
 						{
 							'name': 'new_api_refresh',
 							'value': refresh_value,
-							'domain': 'anyrouter.top',
+							'domain': urlsplit(origin).hostname,
 							'path': '/api/user/auth',
 							'secure': True,
 							'httpOnly': True,
@@ -581,19 +584,19 @@ async def check_in_anyrouter(
 					code = payload.get('code')
 					detail = f', code={code}' if isinstance(code, str) and code else ''
 					return failure(
-						f'AnyRouter session renewal failed (HTTP {status}{detail}); export a new refresh Cookie'
+						f'New API session renewal failed (HTTP {status}{detail}); export a new refresh Cookie'
 					)
 				renewed_token = refreshed.get('access_token')
 				user = refreshed.get('user')
 				if not isinstance(renewed_token, str) or not renewed_token or not isinstance(user, dict):
-					return failure('AnyRouter renewal did not return a login session')
+					return failure('New API renewal did not return a login session')
 				token = renewed_token
 				if str(user.get('id')) != str(account.api_user):
-					return failure('AnyRouter renewed session does not match the configured api_user')
+					return failure('New API renewed session does not match the configured api_user')
 				cookies = await context.cookies([f'{origin}/api/user/auth/refresh'])
 				rotated = next((cookie['value'] for cookie in cookies if cookie['name'] == 'new_api_refresh'), None)
 				if not isinstance(rotated, str) or not rotated or rotated == refresh_value:
-					return failure('AnyRouter renewal did not rotate the refresh Cookie')
+					return failure('New API renewal did not rotate the refresh Cookie')
 				assert session_cipher is not None and session_path is not None
 				session_path.parent.mkdir(parents=True, exist_ok=True)
 				temporary = session_path.with_suffix('.tmp')
@@ -608,18 +611,18 @@ async def check_in_anyrouter(
 		else:
 			client_id = options.get('linuxdo_client_id')
 			if options.get('linuxdo_oauth') is not True or not isinstance(client_id, str) or not client_id:
-				return failure('AnyRouter Linux.do OAuth is not enabled')
+				return failure('New API Linux.do OAuth is not enabled')
 
 			status, payload = await request('/api/oauth/state', 'POST', data={'provider': 'linuxdo', 'intent': 'login'})
 			flow = payload.get('data')
 			if status != 200 or payload.get('success') is not True or not isinstance(flow, dict):
-				return failure(f'AnyRouter could not start Linux.do OAuth (HTTP {status})')
+				return failure(f'New API could not start Linux.do OAuth (HTTP {status})')
 			flow_token = flow.get('flow_token')
 			if not isinstance(flow_token, str) or not flow_token:
-				return failure('AnyRouter returned no OAuth flow token')
+				return failure('New API returned no OAuth flow token')
 
 			query = urlencode({'response_type': 'code', 'client_id': client_id, 'state': flow_token})
-			print(f'[PROCESSING] {account_name}: Starting AnyRouter Linux.do OAuth')
+			print(f'[PROCESSING] {account_name}: Starting New API Linux.do OAuth')
 			authorization_response = None
 			try:
 				async with page.expect_response(
@@ -643,23 +646,23 @@ async def check_in_anyrouter(
 					login_form = await page.locator('input[type="password"]:visible').count() > 0
 					consent_button = await page.get_by_role('button', name='授权', exact=True).first.is_visible()
 					return failure(
-						f'Linux.do did not return to AnyRouter (HTTP {auth_http_status}, '
+						f'Linux.do did not return to New API (HTTP {auth_http_status}, '
 						f'Cloudflare challenge={challenge}, login form={login_form}, consent button={consent_button})'
 					)
-				return failure('AnyRouter did not receive the Linux.do OAuth callback')
+				return failure('New API did not receive the Linux.do OAuth callback')
 
 			if response.status != 200:
-				return failure(f'AnyRouter rejected the Linux.do OAuth callback (HTTP {response.status})')
+				return failure(f'New API rejected the Linux.do OAuth callback (HTTP {response.status})')
 			payload = await response.json()
 			login = payload.get('data')
 			if payload.get('success') is not True or not isinstance(login, dict):
-				return failure('AnyRouter rejected the Linux.do OAuth callback')
+				return failure('New API rejected the Linux.do OAuth callback')
 			access_token = login.get('access_token')
 			user = login.get('user')
 			if not isinstance(access_token, str) or not access_token or not isinstance(user, dict):
-				return failure('AnyRouter Linux.do OAuth did not return a login session')
+				return failure('New API Linux.do OAuth did not return a login session')
 			if str(user.get('id')) != str(account.api_user):
-				return failure('AnyRouter Linux.do login does not match the configured api_user')
+				return failure('New API Linux.do login does not match the configured api_user')
 			token = access_token
 
 		status, payload = await request(provider.user_info_path, token=token)
@@ -672,15 +675,15 @@ async def check_in_anyrouter(
 		):
 			code = payload.get('code')
 			detail = f', code={code}' if isinstance(code, str) and code else ''
-			return failure(f'AnyRouter could not verify the account via /api/user/self (HTTP {status}{detail})')
+			return failure(f'New API could not verify the account via /api/user/self (HTTP {status}{detail})')
 		if account.api_user and str(profile['id']) != str(account.api_user):
-			return failure('AnyRouter account does not match the configured api_user')
+			return failure('New API account does not match the configured api_user')
 		if login is not None:
-			print(f'[INFO] {account_name}: AnyRouter Linux.do login verified via /api/user/self')
+			print(f'[INFO] {account_name}: New API Linux.do login verified via /api/user/self')
 			if options.get('checkin_enabled') is not True:
 				if login.get('checked_in') is not True:
-					return failure('AnyRouter Linux.do login returned no check-in confirmation')
-				print(f'[SUCCESS] {account_name}: AnyRouter confirmed check-in in the Linux.do OAuth callback')
+					return failure('New API Linux.do login returned no check-in confirmation')
+				print(f'[SUCCESS] {account_name}: New API confirmed check-in in the Linux.do OAuth callback')
 				return True, None, user_balance(profile)
 
 		before = user_balance(profile)
@@ -692,7 +695,7 @@ async def check_in_anyrouter(
 			word in message for word in ('already checked in', '已签到', '已经签到', '已簽到', '已經簽到')
 		)
 		if status != 200 or (payload.get('success') is not True and not already_checked):
-			return failure(f'AnyRouter check-in did not succeed (HTTP {status})')
+			return failure(f'New API check-in did not succeed (HTTP {status})')
 		result = payload.get('data')
 		claimed_today = not already_checked and isinstance(result, dict) and result.get('checkin_date') == today
 		if not claimed_today:
@@ -702,9 +705,9 @@ async def check_in_anyrouter(
 			stats = data.get('stats') if isinstance(data, dict) else None
 			records = stats.get('records') if isinstance(stats, dict) else None
 			if status != 200 or payload.get('success') is not True or not isinstance(records, list):
-				return failure(f'Could not verify AnyRouter check-in history (HTTP {status})')
+				return failure(f'Could not verify New API check-in history (HTTP {status})')
 			if not any(isinstance(record, dict) and record.get('checkin_date') == today for record in records):
-				return failure(f'AnyRouter has no check-in record for {today}; will retry')
+				return failure(f'New API has no check-in record for {today}; will retry')
 		message = f'Check-in successful for {today}' if claimed_today else f'Check-in record confirmed for {today}'
 		print(f'[SUCCESS] {account_name}: {message}')
 
@@ -723,7 +726,7 @@ async def check_in_anyrouter(
 			print(f'[WARN] {account_name}: Post-check-in balance unavailable ({type(exc).__name__})')
 		return True, before, None
 	except Exception as exc:
-		return failure(f'AnyRouter browser request failed ({type(exc).__name__})')
+		return failure(f'New API browser request failed ({type(exc).__name__})')
 	finally:
 		if context is not None:
 			try:
@@ -751,11 +754,10 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return await check_in_agentrouter(account, provider_config)
 
 	if (
-		account.provider == 'anyrouter'
-		and provider_config.domain.rstrip('/') == 'https://anyrouter.top'
-		and provider_config.needs_manual_check_in()
-	):
-		return await check_in_anyrouter(account, account_name, provider_config, today)
+		account.provider == 'lumina'
+		or (account.provider == 'anyrouter' and provider_config.domain.rstrip('/') == 'https://anyrouter.top')
+	) and provider_config.needs_manual_check_in():
+		return await check_in_newapi(account, account_name, provider_config, today)
 
 	# 显式认证方式优先
 	all_cookies = None

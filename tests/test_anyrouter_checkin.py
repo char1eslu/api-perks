@@ -64,12 +64,14 @@ async def test_disabled_anyrouter_skips_without_using_personal_token_or_notifyin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first_checkin_succeeds', [True, False])
+@pytest.mark.parametrize('provider_name', ['anyrouter', 'lumina'])
 async def test_renewal_reuses_encrypted_rotated_cookie_even_after_checkin_failure(
-	browser, capsys, first_checkin_succeeds
+	browser, capsys, first_checkin_succeeds, provider_name
 ):
 	page, context = browser
 	seed = 'test-only-refresh-seed'
 	account = AccountConfig(
+		provider=provider_name,
 		cookies={'new_api_refresh': seed, 'new_api_has_session': '1'},
 		api_user='123',
 		access_token='expired-short-token',
@@ -112,6 +114,9 @@ async def test_renewal_reuses_encrypted_rotated_cookie_even_after_checkin_failur
 	]
 	assert all(call.args[0][0]['path'] == '/api/user/auth' for call in context.add_cookies.await_args_list)
 	requests = [call.args[1] for call in page.evaluate.await_args_list]
+	origin = AppConfig.load_from_env().providers[provider_name].domain
+	assert all(arg['origin'] == origin for arg in requests)
+	assert all(call.args[0][0]['domain'] == urlsplit(origin).hostname for call in context.add_cookies.await_args_list)
 	assert sum(arg['path'] == '/api/user/auth/refresh' for arg in requests) == 2
 	assert sum(arg['path'] == '/api/user/checkin' for arg in requests) == 2
 	assert [arg['token'] for arg in requests if arg['path'] == '/api/user/checkin'] == [
@@ -122,6 +127,50 @@ async def test_renewal_reuses_encrypted_rotated_cookie_even_after_checkin_failur
 	assert not list(checkin.ANYROUTER_SESSION_DIR.glob('*.tmp'))
 	output = capsys.readouterr().out
 	assert all(secret not in output for secret in (seed, 'rotated-refresh-one', 'renewed-token-one'))
+
+
+@pytest.mark.asyncio
+async def test_lumina_does_not_reuse_anyrouter_refresh_cache(browser):
+	page, context = browser
+	seed = 'test-refresh-seed'
+	checkin.ANYROUTER_SESSION_DIR.mkdir()
+	legacy = checkin.ANYROUTER_SESSION_DIR / f'{checkin.hashlib.sha256(seed.encode()).hexdigest()}.enc'
+	legacy.write_bytes(b'anyrouter-only-cache')
+	account = AccountConfig(provider='lumina', cookies={'new_api_refresh': seed}, api_user='123')
+	page.evaluate.side_effect = [
+		api_response({'checkin_enabled': True}),
+		api_response({'access_token': 'renewed-token', 'user': {'id': 123}}),
+		api_response({'id': 123, 'quota': 500000}),
+		api_response({'checkin_date': TODAY}),
+		api_response({'id': 123, 'quota': 1000000}),
+	]
+	context.cookies.return_value = [{'name': 'new_api_refresh', 'value': 'rotated-refresh'}]
+
+	success, _, _ = await checkin.check_in_account(account, 0, AppConfig.load_from_env(), TODAY)
+
+	assert success is True
+	assert legacy.read_bytes() == b'anyrouter-only-cache'
+	assert len(list(checkin.ANYROUTER_SESSION_DIR.glob('lumina-*.enc'))) == 1
+	assert context.add_cookies.await_args.args[0][0]['value'] == seed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('record_date', [TODAY, '2026-12-01'])
+async def test_lumina_already_checked_in_requires_the_beijing_day(browser, record_date):
+	page, context = browser
+	account = AccountConfig(provider='lumina', cookies={'session': 'test-only-session'}, api_user='123')
+	page.evaluate.side_effect = [
+		api_response({'checkin_enabled': True}),
+		api_response({'id': 123, 'quota': 500000}),
+		{'status': 200, 'payload': {'success': False, 'message': '今日已签到'}},
+		api_response({'stats': {'checked_in_today': True, 'records': [{'checkin_date': record_date}]}}),
+		api_response({'id': 123, 'quota': 500000}),
+	]
+
+	success, _, _ = await checkin.check_in_account(account, 0, AppConfig.load_from_env(), TODAY)
+
+	assert success is (record_date == TODAY)
+	context.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

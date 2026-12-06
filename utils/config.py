@@ -82,6 +82,12 @@ class AppConfig:
 	def load_from_env(cls) -> 'AppConfig':
 		"""从环境变量加载配置"""
 		providers = {
+			'lumina': ProviderConfig(
+				name='lumina',
+				domain='https://api.luminaai.dpdns.org',
+				login_path='/sign-in',
+				sign_in_path='/api/user/checkin',
+			),
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',

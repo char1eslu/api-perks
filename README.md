@@ -6,7 +6,7 @@
 [![Manual check-in test](https://github.com/char1eslu/api-perks/actions/workflows/checkin.yml/badge.svg)](https://github.com/char1eslu/api-perks/actions/workflows/checkin.yml)
 [![BSD 2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue)](LICENSE)
 
-在服务器上统一管理 AnyRouter、AgentRouter、星驰和 OmniAI 的每日签到。支持多账号、北京时间每日去重、失败重试和 Telegram 通知。日常任务由 systemd 调度，GitHub Actions 提供手动测试入口。
+在服务器上统一管理 AnyRouter、AgentRouter、星驰、OmniAI 和 LuminaAI 的每日签到。支持多账号、北京时间每日去重、失败重试和 Telegram 通知。日常任务由 systemd 调度，GitHub Actions 提供手动测试入口。
 
 ## 支持站点
 
@@ -16,6 +16,7 @@
 | AgentRouter | 邮箱和密码 | 登录时由站点确认签到 |
 | 星驰 API（Sub2API） | 用户 ID 和网页刷新令牌 | 站点确认今日已领取 |
 | [OmniAI](https://sub.omniai.cc/checkin/)（Sub2API） | 邮箱和密码 | 签到日历确认北京时间当天已领取 |
+| [LuminaAI](https://api.luminaai.dpdns.org/profile)（New API） | 用户 ID 和网页刷新 Cookie | 签到记录确认北京时间当天已领取 |
 
 ## 快速开始
 
@@ -29,7 +30,7 @@ PLAYWRIGHT_BROWSERS_PATH="$PWD/.runtime/playwright" uv run --no-sync playwright 
 test -e .env || install -m 0600 .env.example .env
 ```
 
-按 [`.env.example`](.env.example) 填写 `.env`。在 `ANYROUTER_ACCOUNTS` 中可同时配置 AnyRouter、AgentRouter 和 OmniAI，OmniAI 的 `provider` 填 `omniai`。`XINGCHI_ACCOUNTS` 单独配置星驰。需要 Telegram 通知时，再填 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`。
+按 [`.env.example`](.env.example) 填写 `.env`。在 `ANYROUTER_ACCOUNTS` 中可同时配置 AnyRouter、AgentRouter、OmniAI 和 LuminaAI，后两者的 `provider` 分别填 `omniai` 和 `lumina`。LuminaAI 使用个人资料页的用户 ID 和 `new_api_refresh` Cookie。`XINGCHI_ACCOUNTS` 单独配置星驰。需要 Telegram 通知时，再填 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`。
 
 ## 定时运行
 
